@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Event Budget Overrun Early-Warning Tool (Update 2)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div>
+        <h1>Event Budget Overrun Early-Warning Tool</h1>
+        <p class="subtitle">Update 2 &bull; Linear vs. EWMA Forecasts, Contingency Pool, Linked Refund Reversals &amp; Seeded Monte Carlo</p>
+      </div>
+      <div class="topbar-actions no-print">
+        <select id="simHistoryPreset" class="preset-select" title="Load simulated spending history pattern">
+          <option value="surge">Sim History: Late Surge (EWMA &gt; Linear)</option>
+          <option value="steady">Sim History: Steady Linear Pace</option>
+          <option value="frontloaded">Sim History: Front-Loaded Early</option>
+          <option value="cooldown">Sim History: Post-Refund Cooldown</option>
+        </select>
+        <button id="btnLoadSim" class="btn btn-secondary">Load Simulated History</button>
+        <button id="btnResetAll" class="btn btn-ghost-danger">Reset All</button>
+      </div>
+    </header>
+
+    <div id="toastContainer" class="toast-container no-print" aria-live="polite"></div>
+
+    <!-- KPI Summary Strip -->
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <span class="kpi-label">Base + Transferred Budget</span>
+        <strong id="kpiBudget" class="kpi-value">₹0.00</strong>
+        <span id="kpiTransferMeta" class="kpi-meta">Contingency transferred: ₹0.00</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Contingency Pool Left</span>
+        <strong id="kpiContingency" class="kpi-value text-teal">₹0.00</strong>
+        <span id="kpiContingencyMeta" class="kpi-meta">Initial pool: ₹0.00</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Spent / Committed</span>
+        <strong id="kpiSpentCommitted" class="kpi-value">₹0.00</strong>
+        <span id="kpiNetRefundMeta" class="kpi-meta">Net refunds: ₹0.00</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Linear Run-Rate Forecast</span>
+        <strong id="kpiLinear" class="kpi-value">₹0.00</strong>
+        <span id="kpiLinearMeta" class="kpi-meta">Steady daily extrapolation</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">EWMA Forecast (α=<span id="kpiAlpha">0.55</span>)</span>
+        <strong id="kpiEwma" class="kpi-value">₹0.00</strong>
+        <span id="kpiEwmaMeta" class="kpi-meta">Recent-period weighted</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Monte Carlo Any-Breach</span>
+        <strong id="kpiMcBreach" class="kpi-value">0.0%</strong>
+        <span id="kpiMcMeta" class="kpi-meta">Seed: 2026 &bull; 2,000 runs</span>
+      </div>
+    </section>
+
+    <!-- Model Parameters: Forecast / Thresholds, Contingency Pool & Monte Carlo -->
+    <section class="three-col-bar no-print">
+      <!-- 1. Forecast & Warning Parameters -->
+      <div class="panel">
+        <h2>Forecast &amp; Warning Controls</h2>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="ewmaAlpha">EWMA Smoothing (α)</label>
+            <input type="number" id="ewmaAlpha" min="0.1" max="0.9" step="0.05" value="0.55" />
+          </div>
+          <div class="form-group">
+            <label for="elapsedPeriods">Elapsed / Total Days</label>
+            <div class="inline-pair">
+              <input type="number" id="elapsedDays" min="1" max="365" value="15" />
+              <span>/</span>
+              <input type="number" id="totalDays" min="1" max="365" value="30" />
+            </div>
+          </div>
+        </div>
+        <div class="form-row" style="margin-top: 8px;">
+          <div class="form-group">
+            <label for="warnThreshold">Warning (%)</label>
+            <input type="number" id="warnThreshold" min="1" max="99" value="80" />
+          </div>
+          <div class="form-group">
+            <label for="critThreshold">Inclusive Limit (%)</label>
+            <input type="number" id="critThreshold" min="2" max="100" value="100" />
+          </div>
+          <div class="form-group align-end">
+            <button id="btnApplyModel" class="btn btn-primary btn-sm">Apply</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. Contingency Pool & Transfer Rules -->
+      <div class="panel">
+        <div class="panel-header compact">
+          <h2>Contingency Pool &amp; Transfer Rules</h2>
+          <span id="poolBadge" class="badge b-teal">Pool: ₹25,000</span>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="poolInitial">Initial Pool (₹)</label>
+            <input type="number" id="poolInitial" min="0" step="100" value="25000" />
+          </div>
+          <div class="form-group">
+            <label for="poolMinReservePct">Min Reserve Floor (%)</label>
+            <input type="number" id="poolMinReservePct" min="0" max="90" value="20" />
+          </div>
+          <div class="form-group">
+            <label for="poolMaxSinglePct">Max Single Transfer (%)</label>
+            <input type="number" id="poolMaxSinglePct" min="5" max="100" value="50" />
+          </div>
+        </div>
+        <div class="form-row" style="margin-top: 8px;">
+          <div class="form-group">
+            <label for="transferTargetCat">Transfer To Category</label>
+            <select id="transferTargetCat"></select>
+          </div>
+          <div class="form-group">
+            <label for="transferAmount">Transfer Amount (₹)</label>
+            <input type="number" id="transferAmount" min="1" step="0.01" placeholder="e.g., 5000" />
+          </div>
+          <div class="form-group align-end">
+            <button id="btnTransferPool" class="btn btn-primary btn-sm">Transfer Funds</button>
+          </div>
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="ruleRequireRisk" checked />
+          <span>Rule: Only allow transfers to categories ≥ Warning % or projected to breach</span>
+        </label>
+      </div>
+
+      <!-- 3. Seeded Monte Carlo What-If Simulator -->
+      <div class="panel">
+        <div class="panel-header compact">
+          <h2>Monte Carlo What-If (Seeded)</h2>
+          <span class="badge b-info">Deterministic PRNG</span>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="mcSeed">PRNG Seed</label>
+            <input type="number" id="mcSeed" step="1" value="2026" />
+          </div>
+          <div class="form-group">
+            <label for="mcTrials">Simulations</label>
+            <input type="number" id="mcTrials" min="100" max="20000" step="100" value="2000" />
+          </div>
+          <div class="form-group">
+            <label for="mcVolatility">Volatility (±%)</label>
+            <input type="number" id="mcVolatility" min="1" max="100" step="1" value="25" />
+          </div>
+        </div>
+        <div class="form-row" style="margin-top: 8px;">
+          <div class="form-group">
+            <label for="mcWhatIfShock">What-If Spend Shock (%)</label>
+            <input type="number" id="mcWhatIfShock" min="-50" max="100" step="5" value="0" />
+          </div>
+          <div class="form-group align-end">
+            <button id="btnRunMonteCarlo" class="btn btn-primary btn-sm">Run Simulation</button>
+          </div>
+        </div>
+        <p class="helper-note" style="margin-top: 6px;">Same seed + inputs always reproduces identical breach probabilities.</p>
+      </div>
+    </section>
+
+    <!-- Input Forms: Budget & Entries (including Linked Refunds) -->
+    <section class="forms-grid no-print">
+      <div class="panel">
+        <h2>1. Register Budget Category</h2>
+        <form id="budgetForm" class="form-stack" autocomplete="off">
+          <div class="form-row">
+            <div class="form-group">
+              <label for="budgetCategory">Category Name</label>
+              <input type="text" id="budgetCategory" placeholder="e.g., Venue, Food, Sound" required />
+            </div>
+            <div class="form-group">
+              <label for="budgetAmount">Base Budget (₹, Inclusive)</label>
+              <input type="number" id="budgetAmount" min="0" step="0.01" placeholder="e.g., 40000" required />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary">Save Category Budget</button>
+        </form>
+      </div>
+
+      <div class="panel">
+        <h2>2. Record Spend, Commitment, or Linked Refund</h2>
+        <form id="expenseForm" class="form-stack" autocomplete="off">
+          <div class="form-row">
+            <div class="form-group">
+              <label for="invoiceNumber">Invoice / Voucher No.</label>
+              <input type="text" id="invoiceNumber" placeholder="e.g., INV-205 or REF-12" required />
+            </div>
+            <div class="form-group">
+              <label for="expenseType">Entry Type</label>
+              <select id="expenseType" required>
+                <option value="actual">Actual Expense (Spent)</option>
+                <option value="planned">Planned Expense (Committed)</option>
+                <option value="refund">Linked Refund (Reduces Spent)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="entryDay">Timeline Day (1–Total)</label>
+              <input type="number" id="entryDay" min="1" max="365" value="15" required />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group" id="categorySelectGroup">
+              <label for="expenseCategorySelect">Category</label>
+              <select id="expenseCategorySelect" required></select>
+            </div>
+            <div class="form-group hidden" id="customCategoryGroup">
+              <label for="customCategoryInput">Absent Category Name</label>
+              <input type="text" id="customCategoryInput" placeholder="e.g., Emergency Logistics" />
+            </div>
+            <div class="form-group hidden" id="linkedInvoiceGroup">
+              <label for="linkedInvoiceSelect">Link to Original Actual Invoice</label>
+              <select id="linkedInvoiceSelect"></select>
+            </div>
+            <div class="form-group">
+              <label for="expenseAmount">Amount (₹)</label>
+              <input type="number" id="expenseAmount" min="0.01" step="0.01" placeholder="e.g., 6000" required />
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Record Entry</button>
+            <span class="helper-note">Linked refunds validate against original invoice balance and support 1-click reversal.</span>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- Category-Wise Forecast Comparison & Monte Carlo Breach Report -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h2>Category-Wise Forecast Comparison &amp; Breach Probability Report</h2>
+          <p class="panel-desc" id="reportSubtitle">Comparing Linear Run-Rate vs. Exponentially Weighted (EWMA) forecasts and seeded Monte Carlo breach risk.</p>
+        </div>
+        <div class="actions no-print">
+          <button id="btnExportCSV" class="btn btn-outline btn-sm">Export CSV</button>
+          <button id="btnPrint" class="btn btn-secondary btn-sm">Print Report</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Category</th>
+              <th class="num">Effective Limit<br><span class="th-sub">(Base + Transfer)</span></th>
+              <th class="num">Spent / Committed</th>
+              <th class="num">Remaining</th>
+              <th class="num">Linear Forecast</th>
+              <th class="num">EWMA Forecast</th>
+              <th class="num">EWMA − Linear</th>
+              <th class="num">MC Breach Prob.<br><span class="th-sub">(P50 / P90)</span></th>
+              <th>Status Flag</th>
+            </tr>
+          </thead>
+          <tbody id="reportBody"></tbody>
+          <tfoot id="reportFoot"></tfoot>
+        </table>
+      </div>
+    </section>
+
+    <!-- Ledger (with Linked Refund Reversals) & Contingency / Audit Log -->
+    <section class="panel no-print">
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="ledgerTab">Transactions &amp; Linked Refund Reversals (<span id="ledgerCount">0</span>)</button>
+        <button class="tab-btn" data-tab="transfersTab">Contingency Transfers (<span id="transferCount">0</span>)</button>
+        <button class="tab-btn" data-tab="auditTab">Audit &amp; Rule Validation Log (<span id="auditCount">0</span>)</button>
+      </div>
+
+      <div id="ledgerTab" class="tab-content active">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Day</th>
+                <th>Invoice No.</th>
+                <th>Category</th>
+                <th>Type &amp; Link</th>
+                <th class="num">Amount</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="ledgerBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="transfersTab" class="tab-content">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Transfer ID</th>
+                <th>Target Category</th>
+                <th class="num">Amount Transferred</th>
+                <th class="num">Pool Remaining After</th>
+                <th>Rule Check</th>
+              </tr>
+            </thead>
+            <tbody id="transfersBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="auditTab" class="tab-content">
+        <div id="auditLog" class="log-box"></div>
+      </div>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
